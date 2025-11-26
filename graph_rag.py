@@ -1,4 +1,5 @@
 import marimo
+import time
 
 __generated_with = "0.14.17"
 app = marimo.App(width="medium")
@@ -36,9 +37,16 @@ def _(KuzuDatabaseManager, mo, run_graph_rag, text_ui):
     db_manager = KuzuDatabaseManager(db_name)
 
     question = text_ui.value
+    start_time = time.perf_counter()
 
     with mo.status.spinner(title="Generating answer...") as _spinner:
         result = run_graph_rag([question], db_manager)[0]
+
+    end_time = time.perf_counter()
+    whole_time = (end_time - start_time) * 1000
+    mo.md(f"**Time taken for whole process:** {whole_time:.2f} milliseconds")
+    print(f"Time taken for whole process: {whole_time:.2f} milliseconds")
+    print(f"================================Process End====================================")
 
     query = result['query']
     answer = result['answer'].response
@@ -97,6 +105,69 @@ def _(GraphSchema, Query, dspy):
         input_schema: str = dspy.InputField()
         query: Query = dspy.OutputField()
 
+    class Text2CypherWithExemplars(dspy.Signature):
+        """
+        Translate the question into a valid Cypher query that respects the graph schema by using the provided examples as reference.
+
+        EXAMPLES:
+        {exemplars}
+
+        <SYNTAX>
+        - When matching on Scholar names, ALWAYS match on the `knownName` property
+        - For countries, cities, continents and institutions, you can match on the `name` property
+        - Use short, concise alphanumeric strings as names of variable bindings (e.g., `a1`, `r1`, etc.)
+        - Always strive to respect the relationship direction (FROM/TO) using the schema information.
+        - When comparing string properties, ALWAYS do the following:
+            - Lowercase the property values before comparison
+            - Use the WHERE clause
+            - Use the CONTAINS operator to check for presence of one substring in the other
+        - DO NOT use APOC as the database does not support it.
+        </SYNTAX>
+
+        <RETURN_RESULTS>
+        - If the result is an integer, return it as an integer (not a string).
+        - When returning results, return property values rather than the entire node or relationship.
+        - Do not attempt to coerce data types to number formats (e.g., integer, float) in your results.
+        - NO Cypher keywords should be returned by your query.
+        </RETURN_RESULTS>
+        """
+
+        question: str = dspy.InputField()
+        input_schema: str = dspy.InputField()
+        exemplars: str = dspy.InputField()
+        query: Query = dspy.OutputField()
+
+    class Text2CypherWithSelfRefinementLoop(dspy.Signature):
+        """
+        Translate the question into a valid Cypher query.
+        Does the validation and loops again to create valid query if query is not valid.
+        Sends LLM the triple containing past questions, queries and error messages
+
+        <SYNTAX>
+        - When matching on Scholar names, ALWAYS match on the `knownName` property
+        - For countries, cities, continents and institutions, you can match on the `name` property
+        - Use short, concise alphanumeric strings as names of variable bindings (e.g., `a1`, `r1`, etc.)
+        - Always strive to respect the relationship direction (FROM/TO) using the schema information.
+        - When comparing string properties, ALWAYS do the following:
+            - Lowercase the property values before comparison
+            - Use the WHERE clause
+            - Use the CONTAINS operator to check for presence of one substring in the other
+        - DO NOT use APOC as the database does not support it.
+        </SYNTAX>
+
+        <RETURN_RESULTS>
+        - If the result is an integer, return it as an integer (not a string).
+        - When returning results, return property values rather than the entire node or relationship.
+        - Do not attempt to coerce data types to number formats (e.g., integer, float) in your results.
+        - NO Cypher keywords should be returned by your query.
+        </RETURN_RESULTS>
+        """
+
+        question: str = dspy.InputField()
+        input_schema: str = dspy.InputField()
+        exemplars: str = dspy.InputField()
+        triples: str = dspy.InputField()
+        query: Query = dspy.OutputField()
 
     class AnswerQuestion(dspy.Signature):
         """
@@ -136,6 +207,7 @@ def _(kuzu):
 
         @property
         def get_schema_dict(self) -> dict[str, list[dict]]:
+            dict_start_time = time.perf_counter()
             response = self.conn.execute("CALL SHOW_TABLES() WHERE type = 'NODE' RETURN *;")
             nodes = [row[1] for row in response]  # type: ignore
             response = self.conn.execute("CALL SHOW_TABLES() WHERE type = 'REL' RETURN *;")
@@ -165,6 +237,11 @@ def _(kuzu):
                 for row in rel_properties:  # type: ignore
                     edge["properties"].append({"name": row[1], "type": row[2]})  # type: ignore
                 schema["edges"].append(edge)
+            dict_end_time = time.perf_counter()
+            dict_time = (dict_end_time - dict_start_time) * 1000
+            
+            print(f"================================Process Start==================================")
+            print(f"Time taken to get schema as dict: {dict_time:.2f} milliseconds")
             return schema
     return (KuzuDatabaseManager,)
 
@@ -207,6 +284,11 @@ def _(
     Query,
     Text2Cypher,
     dspy,
+    Text2CypherWithExemplars,  # 追加
+    ExemplarStore,  # ここに追加！
+    Text2CypherCache,
+    Text2CypherWithSelfRefinementLoop,
+    CypherPostProcessor
 ):
     class GraphRAG(dspy.Module):
         """
@@ -214,16 +296,111 @@ def _(
         on the Kuzu database, to generate a natural language response.
         """
 
-        def __init__(self):
+        def __init__(self, use_exemplars: bool = True, use_cache: bool = True, use_loop: bool = True, use_post_process: bool = True):
             self.prune = dspy.Predict(PruneSchema)
-            self.text2cypher = dspy.ChainOfThought(Text2Cypher)
+            self.use_exemplars = use_exemplars
+            self.use_loop = use_loop
+            self.use_post_process = use_post_process
+            self.triples = []
+
+            if use_exemplars:
+                self.exemplar_store = ExemplarStore()
+                if use_loop:
+                    self.text2cypher = dspy.ChainOfThought(Text2CypherWithSelfRefinementLoop)
+                else:
+                    self.text2cypher = dspy.ChainOfThought(Text2CypherWithExemplars)                
+            else:  
+                self.text2cypher = dspy.ChainOfThought(Text2Cypher)
+            
+            if use_cache:
+                self.cache = Text2CypherCache()
+            else:
+                self.cache = None
+            
+            if use_post_process:
+                self.post_processor = CypherPostProcessor()
+            else:
+                self.post_processor = None
+
             self.generate_answer = dspy.ChainOfThought(AnswerQuestion)
 
+        def _format_exemplars(self, exemplars: list[dict]) -> str:
+            """例を読みやすい形式にフォーマット"""
+            formatted = []
+            for i, ex in enumerate(exemplars, 1):
+                formatted.append(f"""Example {i} (similarity: {ex['similarity']:.2f}):Question: {ex['question']} Cypher: {ex['cypher']}""")
+            return "\n".join(formatted)
+        
+        def _format_triples(self, triples: list[dict]) -> str:
+            """
+            Format a list of triples (question, query, error) into a readable block format
+            for use inside DSPy signature inputs.
+            """
+            blocks = []
+            for i, t in enumerate(triples, 1):
+                block = f"""=== TRIPLE {i} ===
+                    QUESTION: {t['question']}
+                    QUERY: {t['query']}
+                    ERROR: {t['error']}
+                    """
+                blocks.append(block)
+            return "\n".join(blocks)
+
         def get_cypher_query(self, question: str, input_schema: str) -> Query:
+            prune_start = time.perf_counter()
             prune_result = self.prune(question=question, input_schema=input_schema)
+            prune_end = time.perf_counter()
+            prune_time = (prune_end - prune_start) * 1000
+            print(f"Time taken for pruning schema: {prune_time:.2f} milliseconds")
             schema = prune_result.pruned_schema
-            text2cypher_result = self.text2cypher(question=question, input_schema=schema)
+
+            create_query_start = time.perf_counter()
+            # キャッシュをチェック
+            if hasattr(self, 'cache') and self.cache:
+                cache_result = self.cache.get(question, str(schema))
+                if cache_result:
+                    print(f"Cache hit \n Stats: {self.cache.get_stats()}")
+                    create_query_end = time.perf_counter()
+                    create_query_time = (create_query_end - create_query_start) * 1000
+                    print(f"Time taken for creating query with cache: {create_query_time:.2f} milliseconds")
+                    return cache_result['query']
+            # キャッシュヒットしない場合はクエリ生成
+            if self.use_exemplars:
+                # 類似した例を取得
+                similar_examples = self.exemplar_store.get_similar_exemplars(question, k=3)
+                exemplars_text = self._format_exemplars(similar_examples)
+                # Text2Cypherに例を渡す、ループがオンなら追加で過去の質問、クエリとエラーメッセージを渡す
+                if self.use_loop:
+                    triples_text = self._format_triples(self.triples)
+                    text2cypher_result = self.text2cypher(
+                        question=question,
+                        input_schema=schema,
+                        exemplars = exemplars_text,
+                        triples = triples_text
+                    )
+                else:
+                    text2cypher_result = self.text2cypher(
+                        question=question,
+                        input_schema=schema,
+                        exemplars=exemplars_text
+                    )
+            else:
+                text2cypher_result = self.text2cypher(question=question, input_schema=schema)
             cypher_query = text2cypher_result.query
+
+            # post_processorにてルールベースでクエリを修正(現在Lowercase強制のみ実装)
+            if self.post_processor:
+                original_query = cypher_query.query
+                processed_query = self.post_processor.post_process(original_query)
+                cypher_query.query = processed_query
+
+            # キャッシュに追加
+            if hasattr(self, 'cache') and self.cache:
+                self.cache.set(question, str(schema), cypher_query)
+
+            create_query_end = time.perf_counter()
+            create_query_time = (create_query_end - create_query_start) * 1000
+            print(f"Time taken for creating query without cache: {create_query_time:.2f} milliseconds")
             return cypher_query
 
         def run_query(
@@ -232,15 +409,39 @@ def _(
             """
             Run a query synchronously on the database.
             """
-            result = self.get_cypher_query(question=question, input_schema=input_schema)
-            query = result.query
-            try:
-                # Run the query on the database
-                result = db_manager.conn.execute(query)
-                results = [item for row in result for item in row]
-            except RuntimeError as e:
-                print(f"Error running query: {e}")
-                results = None
+            # ループがオンならエラー出なくなるまでexecuteし続ける
+            result = None
+            query = ""
+            
+            max_tries = 5 if self.use_loop else 1
+            tries = 0
+
+            query_start = time.perf_counter()
+            while True:
+                try:
+                    tries += 1
+                    result = self.get_cypher_query(question=question, input_schema=input_schema)
+                    query = result.query
+                    # Run the query on the database
+                    result = db_manager.conn.execute(query)
+                    results = [item for row in result for item in row]
+                    break
+                except RuntimeError as e:
+                    if tries >= max_tries:
+                        print(f"Maximum number of error running query passed, giving up")
+                        results = None
+                        break
+                    newTriple = {
+                        "question": question,
+                        "query": query,
+                        "errorMessage": str(e)
+                    }
+                    print(f"Error running query, new triple added: {newTriple}")
+                    self.triples.append(newTriple)
+
+            query_end = time.perf_counter()
+            query_time = (query_end - query_start) * 1000
+            print(f"Time taken for running query: {query_time:.2f} milliseconds")
             return query, results
 
         def forward(self, db_manager: KuzuDatabaseManager, question: str, input_schema: str):
@@ -275,10 +476,11 @@ def _(
                 }
                 return response
 
-
+    graph_rag_instance = GraphRAG()
     def run_graph_rag(questions: list[str], db_manager: KuzuDatabaseManager) -> list[Any]:
         schema = str(db_manager.get_schema_dict)
-        rag = GraphRAG()
+        # rag = GraphRAG()
+        rag = graph_rag_instance
         # Run pipeline
         results = []
         for question in questions:
@@ -286,7 +488,8 @@ def _(
             results.append(response)
         return results
 
-    return (run_graph_rag,)
+    return (run_graph_rag, graph_rag_instance)
+
 
 
 @app.cell
@@ -300,6 +503,7 @@ def _():
     import os
     from textwrap import dedent
     from typing import Any
+    import time
 
     import dspy
     import kuzu
@@ -307,6 +511,10 @@ def _():
     from dspy.adapters.baml_adapter import BAMLAdapter
     from pydantic import BaseModel, Field
 
+    from exemplar_store import ExemplarStore
+    from lru_cache import Text2CypherCache
+    from cypher_post_processor import CypherPostProcessor
+    
     load_dotenv()
 
     OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY")
@@ -319,6 +527,10 @@ def _():
         dspy,
         kuzu,
         mo,
+        ExemplarStore,
+        Text2CypherCache,
+        time,
+        CypherPostProcessor
     )
 
 
